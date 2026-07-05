@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Live Stream</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      margin: 2rem;
+      background: #111;
+      color: #eee;
+    }
+    h1 { margin-bottom: 0.25rem; }
+    #status { color: #aaa; margin-bottom: 1rem; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 640px) 1fr;
+      gap: 1.5rem;
+      align-items: start;
+    }
+    #video-wrap {
+      background: #000;
+      border: 1px solid #333;
+      border-radius: 6px;
+      overflow: hidden;
+      min-height: 360px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #video-player {
+      width: 100%;
+      line-height: 0;
+    }
+    #video-player canvas {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    h2 {
+      font-size: 1rem;
+      margin: 0 0 0.75rem;
+      color: #ccc;
+    }
+    #list {
+      list-style: none;
+      padding: 0;
+      max-width: 720px;
+    }
+    li {
+      background: #1c1c1c;
+      border: 1px solid #333;
+      border-radius: 6px;
+      padding: 0.75rem 1rem;
+      margin-bottom: 0.5rem;
+      font-family: ui-monospace, monospace;
+      font-size: 0.85rem;
+    }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Live Stream</h1>
+  <p id="status">Connecting…</p>
+
+  <div class="layout">
+    <section>
+      <h2>Video</h2>
+      <div id="video-wrap">
+        <div id="video-player" class="jsmpeg"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Detections (motion frames only)</h2>
+      <ul id="list"></ul>
+    </section>
+  </div>
+
+  <script src="/config.js"></script>
+  <script src="/JSMpeg.min.js"></script>
+  <script>
+    const statusEl = document.getElementById("status");
+    const listEl = document.getElementById("list");
+    const maxItems = 30;
+    const apiHost = window.STREAM_API_HOST || location.host;
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const jsmpegUrl = window.JSMPEG_WS_URL || `${wsProtocol}//${apiHost}/live/jsmpeg/test`;
+    const detectionsBase = `${wsProtocol}//${apiHost}`;
+
+    let videoReady = false;
+    let detectionsReady = false;
+
+    function updateStatus() {
+      if (videoReady && detectionsReady) {
+        statusEl.textContent = "Video and detections connected";
+      } else if (videoReady) {
+        statusEl.textContent = "Video connected, waiting for detections…";
+      } else if (detectionsReady) {
+        statusEl.textContent = "Detections connected, waiting for video…";
+      }
+    }
+
+    const videoWrap = document.getElementById("video-player");
+    new JSMpeg.VideoElement(
+      videoWrap,
+      jsmpegUrl,
+      {},
+      {
+        audio: false,
+        protocols: [],
+        disableGl: true,
+        disableWebAssembly: true,
+        videoBufferSize: 4 * 1024 * 1024,
+        onVideoDecode: () => {
+          if (!videoReady) {
+            videoReady = true;
+            updateStatus();
+          }
+        },
+      },
+    );
+
+    statusEl.textContent = "Connecting video to " + jsmpegUrl;
+
+    const detectionsSocket = new WebSocket(`${detectionsBase}/ws/detections`);
+
+    detectionsSocket.onopen = () => {
+      detectionsReady = true;
+      updateStatus();
+    };
+
+    detectionsSocket.onclose = () => {
+      detectionsReady = false;
+      statusEl.textContent = "Detections disconnected";
+    };
+
+    detectionsSocket.onerror = () => {
+      statusEl.textContent = "Detections connection error";
+    };
+
+    detectionsSocket.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      const item = document.createElement("li");
+      item.textContent = JSON.stringify(data);
+      listEl.prepend(item);
+      while (listEl.children.length > maxItems) {
+        listEl.removeChild(listEl.lastChild);
+      }
+    };
+  </script>
+</body>
+</html>
