@@ -8,11 +8,12 @@ class StreamConfig:
     redis_url: str = "redis://:infini_rag_flow@localhost:6379/0"
     frame_width: int = 640
     frame_height: int = 480
-    target_fps: int = 8
+    target_fps: int = 10
     shm_slot_count: int = 20
     channels: int = 3
     motion_threshold: float = 5.0
     jsmpeg_quality: int = 8
+    jsmpeg_output_fps: int = 25
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     static_host: str = "0.0.0.0"
@@ -35,7 +36,8 @@ class StreamConfig:
     @property
     def jsmpeg_ws_url(self) -> str:
         return (
-            f"ws://{self.api_client_host}:{self.api_port}/live/jsmpeg/{self.camera_name}"
+            f"ws://{self.api_client_host}:{self.api_port}"
+            f"/live/jsmpeg/{self.camera_name}"
         )
 
     @property
@@ -51,5 +53,9 @@ class StreamConfig:
         return f"object_detection_{self.camera_name}"
 
     @property
-    def player_queue(self) -> str:
-        return f"player_{self.camera_name}"
+    def detection_results_queue(self) -> str:
+        return f"detection_results_{self.camera_name}"
+
+    @property
+    def preview_queue(self) -> str:
+        return f"preview_{self.camera_name}"

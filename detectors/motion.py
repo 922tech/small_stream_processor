@@ -4,6 +4,7 @@ from multiprocessing import Event, Process
 import numpy as np
 
 from small_stream_processor.frame import FrameAddress, FrameBufferManager, FrameQueue
+from small_stream_processor.process_utils import bootstrap_worker_process
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class MotionDetector(Process):
         self._previous_sample: np.ndarray | None = None
 
     def run(self) -> None:
+        bootstrap_worker_process(self.stop_event)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

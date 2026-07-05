@@ -1,7 +1,8 @@
 import logging
 import select
 import subprocess
-from typing import IO
+
+from small_stream_processor.process_utils import popen_child_process, terminate_subprocess
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +16,7 @@ class StreamReader:
         width: int,
         height: int,
         frame_size_bytes: int,
-        target_fps: int = 8,
+        target_fps: int = 10,
         ffmpeg_path: str = "ffmpeg",
         read_timeout: float = 0.5,
     ) -> None:
@@ -34,13 +35,12 @@ class StreamReader:
 
         command = self.build_command()
         logger.info("Starting ffmpeg for %s", self.rtsp_url)
-        self._process = subprocess.Popen(
+        self._process = popen_child_process(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             bufsize=self.frame_size * 10,
-            start_new_session=True,
         )
 
     def build_command(self) -> list[str]:
@@ -94,23 +94,15 @@ class StreamReader:
         if self._process is None:
             return
 
-        if self._process.poll() is None:
-            if self._process.stdout is not None:
-                self._process.stdout.close()
-            if self._process.stderr is not None:
-                self._process.stderr.close()
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                logger.warning("ffmpeg did not exit gracefully; killing")
-                self._process.kill()
-                self._process.wait(timeout=1)
-
+        if self._process.stdout is not None:
+            self._process.stdout.close()
+        if self._process.stderr is not None:
+            self._process.stderr.close()
+        terminate_subprocess(self._process, name="capture ffmpeg")
         self._process = None
 
     @property
-    def _stdout(self) -> IO[bytes] | None:
+    def _stdout(self):
         if self._process is None:
             return None
         return self._process.stdout

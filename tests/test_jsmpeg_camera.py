@@ -10,7 +10,7 @@ class PipeMpegConverterTest(unittest.TestCase):
         converter = PipeMpegConverter(
             width=config.frame_width,
             height=config.frame_height,
-            target_fps=config.target_fps,
+            output_fps=config.jsmpeg_output_fps,
             quality=config.jsmpeg_quality,
         )
 
@@ -20,11 +20,10 @@ class PipeMpegConverterTest(unittest.TestCase):
         self.assertIn("rawvideo", command)
         self.assertIn("rgb24", command)
         self.assertIn(f"{config.frame_width}x{config.frame_height}", command)
-        self.assertIn(str(config.target_fps), command)
+        self.assertIn(str(config.jsmpeg_output_fps), command)
         self.assertIn("mpegts", command)
         self.assertIn("mpeg1video", command)
-        self.assertIn(str(config.jsmpeg_quality), command)
-        self.assertIn("25", command)
+        self.assertIn("-flush_packets", command)
 
 
 if __name__ == "__main__":

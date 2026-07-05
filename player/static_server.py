@@ -10,6 +10,21 @@ logger = logging.getLogger(__name__)
 CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
 
 
+class _StaticRequestHandler(http.server.SimpleHTTPRequestHandler):
+    """Serve static files; never cache generated config.js."""
+
+    def end_headers(self) -> None:
+        if self.path.rstrip("/") == "/config.js":
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+        super().end_headers()
+
+
+class _ReuseAddrTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    allow_reuse_port = True
+
+
 class StaticServer:
     """Serves the browser UI from the client directory on a dedicated port."""
 
@@ -33,10 +48,9 @@ class StaticServer:
 
     def start(self) -> None:
         self._write_config()
-        handler = partial(http.server.SimpleHTTPRequestHandler, directory=str(self.client_dir))
-        self._httpd = socketserver.ThreadingTCPServer((self.host, self.port), handler)
+        handler = partial(_StaticRequestHandler, directory=str(self.client_dir))
+        self._httpd = _ReuseAddrTCPServer((self.host, self.port), handler)
         self._httpd.daemon_threads = True
-        self._httpd.allow_reuse_address = True
 
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,

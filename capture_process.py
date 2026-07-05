@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import logging
-import queue
 import time
 from multiprocessing import Event, Process
-from multiprocessing import Queue as MpQueue
 
 from small_stream_processor.frame import FrameAddress, FrameBufferManager, FrameQueue
+from small_stream_processor.process_utils import bootstrap_worker_process
 from small_stream_processor.stream_reader import StreamReader
 
 logger = logging.getLogger(__name__)
@@ -21,7 +20,7 @@ class CaptureProcess(Process):
         frame_buffer: FrameBufferManager,
         output_queue: FrameQueue,
         stop_event: Event,
-        preview_queue: MpQueue | None = None,
+        preview_queue: FrameQueue | None = None,
     ) -> None:
         super().__init__(name=f"capture:{frame_buffer.camera_name}", daemon=True)
         self.stream_reader = stream_reader
@@ -31,6 +30,7 @@ class CaptureProcess(Process):
         self.preview_queue = preview_queue
 
     def run(self) -> None:
+        bootstrap_worker_process(self.stop_event)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -59,22 +59,18 @@ class CaptureProcess(Process):
                     continue
 
                 shm_slot = self.frame_buffer.write_frame(raw_frame)
-                if self.preview_queue is not None:
-                    try:
-                        self.preview_queue.put_nowait(raw_frame)
-                    except queue.Full:
-                        pass
-                self.output_queue.put(
-                    FrameAddress(
-                        timestamp=time.time(),
-                        frame_id=frame_id,
-                        camera_name=self.frame_buffer.camera_name,
-                        shm_slot=shm_slot,
-                        width=self.frame_buffer.width,
-                        height=self.frame_buffer.height,
-                        channels=self.frame_buffer.channels,
-                    )
+                address = FrameAddress(
+                    timestamp=time.time(),
+                    frame_id=frame_id,
+                    camera_name=self.frame_buffer.camera_name,
+                    shm_slot=shm_slot,
+                    width=self.frame_buffer.width,
+                    height=self.frame_buffer.height,
+                    channels=self.frame_buffer.channels,
                 )
+                if self.preview_queue is not None:
+                    self.preview_queue.put(address)
+                self.output_queue.put(address)
 
                 frame_id += 1
 

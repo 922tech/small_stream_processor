@@ -84,8 +84,33 @@ class FrameQueue:
 
         return json.loads(fields["payload"])
 
+    def get_latest(self) -> dict | None:
+        """Return the newest queue item, or None if nothing new since the last read."""
+        latest = self._client.xrevrange(self.name, count=1)
+        if not latest:
+            return None
+
+        message_id, fields = latest[0]
+        if message_id == self._last_id:
+            return None
+
+        self._last_id = message_id
+        return json.loads(fields["payload"])
+
+    def get_latest_frame(self) -> FrameAddress | None:
+        data = self.get_latest()
+        if data is None:
+            return None
+        return FrameAddress.from_dict(data)
+
     def depth(self) -> int:
         return self._client.xlen(self.name)
+
+    def seek_latest(self) -> None:
+        """Skip any backlog so the next read only returns newly published items."""
+        latest = self._client.xrevrange(self.name, count=1)
+        if latest:
+            self._last_id = latest[0][0]
 
     def ping(self) -> bool:
         return bool(self._client.ping())

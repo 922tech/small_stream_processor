@@ -67,6 +67,7 @@ class JsmpegWebSocketServer:
             self.host,
             self.port,
             process_request=self._process_request,
+            compression=None,
         ) as server:
             self._server = server
             self._ready.set()

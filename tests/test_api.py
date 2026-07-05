@@ -9,7 +9,7 @@ from prometheus_client import CollectorRegistry
 
 from small_stream_processor.api import ApiServer
 from small_stream_processor.metrics import StreamMetrics
-from small_stream_processor.player import Player
+from small_stream_processor.player import DetectionBroadcaster
 from small_stream_processor.player.jsmpeg.hub import JsmpegBroadcastHub
 
 
@@ -23,13 +23,13 @@ class ApiServerTest(unittest.TestCase):
         self.pipeline.detector.is_alive.return_value = True
         self.jsmpeg_hub = JsmpegBroadcastHub("test")
 
-        self.player = Player(
+        self.detection_broadcaster = DetectionBroadcaster(
             input_queue=MagicMock(),
             metrics=self.metrics,
             stop_event=Event(),
         )
         self.api = ApiServer(
-            player=self.player,
+            detection_broadcaster=self.detection_broadcaster,
             metrics=self.metrics,
             pipeline=self.pipeline,
             queue_monitors=[],

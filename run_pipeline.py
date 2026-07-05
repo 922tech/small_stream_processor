@@ -6,6 +6,7 @@ from multiprocessing import Event
 from small_stream_processor.config import StreamConfig
 from small_stream_processor.detectors import DetectionResult
 from small_stream_processor.pipeline import build_pipeline
+from small_stream_processor.process_utils import stop_processes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,7 +44,7 @@ def main() -> None:
                 stop_event.set()
                 break
 
-            result_data = pipeline.player_queue.get_data(timeout=1.0)
+            result_data = pipeline.detection_results_queue.get_data(timeout=1.0)
             if result_data is not None:
                 result = DetectionResult.from_dict(result_data)
                 logger.info(
@@ -56,12 +57,7 @@ def main() -> None:
             time.sleep(0.01)
     finally:
         stop_event.set()
-        for process in (pipeline.capture, pipeline.motion, pipeline.detector):
-            process.join(timeout=10)
-            if process.is_alive():
-                logger.warning("Process %s did not stop cleanly", process.name)
-                process.terminate()
-                process.join(timeout=5)
+        stop_processes((pipeline.capture, pipeline.motion, pipeline.detector))
         pipeline.frame_buffer.cleanup()
 
 

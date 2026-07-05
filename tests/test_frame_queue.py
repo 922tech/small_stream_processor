@@ -24,6 +24,35 @@ class FrameQueueRoundtripTest(unittest.TestCase):
         self.assertEqual(restored.frame_id, 42)
         self.assertEqual(restored.shm_slot, "test_frame0")
 
+    def test_get_latest_returns_newest_item(self) -> None:
+        config = StreamConfig()
+        queue = FrameQueue("test_latest", config.redis_url)
+
+        first = FrameAddress(
+            timestamp=1.0,
+            frame_id=1,
+            camera_name="test",
+            shm_slot="test_frame0",
+            width=640,
+            height=480,
+        )
+        second = FrameAddress(
+            timestamp=2.0,
+            frame_id=2,
+            camera_name="test",
+            shm_slot="test_frame1",
+            width=640,
+            height=480,
+        )
+        queue.put(first)
+        queue.put(second)
+
+        latest = queue.get_latest_frame()
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.frame_id, 2)
+
+        self.assertIsNone(queue.get_latest_frame())
+
 
 class FrameBufferManagerTest(unittest.TestCase):
     def setUp(self) -> None:

@@ -227,7 +227,7 @@ All defaults are in `StreamConfig` (`config.py`). Important fields:
 | `rtsp_url` | `rtsp://localhost:8554/test` | Single RTSP source |
 | `redis_url` | `redis://:infini_rag_flow@localhost:6379/0` | Redis Streams backend |
 | `frame_width` / `frame_height` | 640 × 480 | Capture and encode size |
-| `target_fps` | 8 | Capture rate and JSMpeg input rate |
+| `target_fps` | 10 | Capture rate and JSMpeg input rate |
 | `shm_slot_count` | 20 | SHM circular buffer depth |
 | `motion_threshold` | 5.0 | Mean pixel diff for motion gate |
 | `jsmpeg_quality` | 8 | ffmpeg mpeg1video `-q` value |

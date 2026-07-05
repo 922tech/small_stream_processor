@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import logging
-import queue
 import select
 import subprocess as sp
 import threading
+import time
 
-from multiprocessing import Queue
 from multiprocessing.synchronize import Event as MpEvent
 
 from small_stream_processor.config import StreamConfig
+from small_stream_processor.frame import FrameBufferManager, FrameQueue
 from small_stream_processor.player.jsmpeg.hub import JsmpegBroadcastHub
+from small_stream_processor.process_utils import popen_child_process, terminate_subprocess
 
 logger = logging.getLogger(__name__)
 
@@ -22,14 +23,14 @@ class PipeMpegConverter:
         self,
         width: int,
         height: int,
-        target_fps: int,
+        output_fps: int,
         quality: int,
         ffmpeg_path: str = "ffmpeg",
         read_timeout: float = 0.5,
     ) -> None:
         self.width = width
         self.height = height
-        self.target_fps = target_fps
+        self.output_fps = output_fps
         self.quality = quality
         self.ffmpeg_path = ffmpeg_path
         self.read_timeout = read_timeout
@@ -40,13 +41,17 @@ class PipeMpegConverter:
             return
 
         command = self.build_command()
-        logger.info("Starting JSMpeg pipe encoder (%sx%s @ %sfps)", self.width, self.height, self.target_fps)
-        self.process = sp.Popen(
+        logger.info(
+            "Starting JSMpeg pipe encoder (%sx%s @ %sfps)",
+            self.width,
+            self.height,
+            self.output_fps,
+        )
+        self.process = popen_child_process(
             command,
             stdout=sp.PIPE,
             stderr=sp.DEVNULL,
             stdin=sp.PIPE,
-            start_new_session=True,
         )
 
     def build_command(self) -> list[str]:
@@ -64,13 +69,15 @@ class PipeMpegConverter:
             "-video_size",
             f"{self.width}x{self.height}",
             "-framerate",
-            str(self.target_fps),
+            str(self.output_fps),
             "-i",
             "pipe:",
             "-threads",
             "1",
             "-f",
             "mpegts",
+            "-s",
+            f"{self.width}x{self.height}",
             "-codec:v",
             "mpeg1video",
             "-bf",
@@ -78,7 +85,9 @@ class PipeMpegConverter:
             "-q",
             str(self.quality),
             "-r",
-            "25",
+            str(self.output_fps),
+            "-flush_packets",
+            "1",
             "pipe:",
         ]
 
@@ -88,7 +97,6 @@ class PipeMpegConverter:
 
         try:
             self.process.stdin.write(frame)
-            self.process.stdin.flush()
         except (BrokenPipeError, ValueError):
             logger.warning("JSMpeg encoder stdin closed")
 
@@ -118,58 +126,71 @@ class PipeMpegConverter:
         if self.process is None:
             return
 
-        if self.process.poll() is None:
-            if self.process.stdin is not None:
-                try:
-                    self.process.stdin.close()
-                except OSError:
-                    pass
-            if self.process.stdout is not None:
-                self.process.stdout.close()
-            self.process.terminate()
+        if self.process.stdin is not None:
             try:
-                self.process.wait(timeout=2)
-            except sp.TimeoutExpired:
-                logger.warning("JSMpeg ffmpeg did not exit gracefully; killing")
-                self.process.kill()
-                self.process.wait(timeout=1)
-
+                self.process.stdin.close()
+            except OSError:
+                pass
+        if self.process.stdout is not None:
+            self.process.stdout.close()
+        terminate_subprocess(self.process, name="JSMpeg ffmpeg")
         self.process = None
 
 
-class FeedThread(threading.Thread):
-    """Pulls captured frames and feeds the pipe encoder."""
+class PreviewFeedThread(threading.Thread):
+    """Reads preview frame addresses and feeds the pipe encoder at a steady rate."""
 
     def __init__(
         self,
         camera_name: str,
-        frame_queue: Queue,
+        frame_queue: FrameQueue,
+        frame_buffer: FrameBufferManager,
         converter: PipeMpegConverter,
         stop_event: MpEvent,
     ) -> None:
         super().__init__(name=f"jsmpeg-feed:{camera_name}", daemon=True)
         self.camera_name = camera_name
         self.frame_queue = frame_queue
+        self.frame_buffer = frame_buffer
         self.converter = converter
         self.stop_event = stop_event
 
     def run(self) -> None:
+        output_fps = max(self.converter.output_fps, 1)
+        frame_interval = 1.0 / output_fps
+        next_frame_at = time.monotonic()
+        last_frame: bytes | None = None
+
         while not self.stop_event.is_set():
             if self.converter.poll() is not None:
                 logger.warning("JSMpeg encoder exited for %s; restarting", self.camera_name)
                 self.converter.stop()
                 self.converter.start()
+                next_frame_at = time.monotonic()
+                last_frame = None
 
-            try:
-                frame = self.frame_queue.get(timeout=0.5)
-            except queue.Empty:
+            address = self.frame_queue.get_latest_frame()
+            if address is not None:
+                frame = self.frame_buffer.read_slot(address.shm_slot)
+                if frame is not None:
+                    last_frame = frame.tobytes()
+
+            if last_frame is None:
+                time.sleep(min(frame_interval, 0.05))
                 continue
 
-            self.converter.write(frame)
+            now = time.monotonic()
+            if now < next_frame_at:
+                time.sleep(next_frame_at - now)
+            elif now - next_frame_at > frame_interval:
+                next_frame_at = now
+
+            self.converter.write(last_frame)
+            next_frame_at += frame_interval
 
 
-class BroadcastThread(threading.Thread):
-    """Reads encoded MPEG-TS chunks and pushes them to websocket clients."""
+class MpegPublishThread(threading.Thread):
+    """Reads encoded MPEG-TS chunks and publishes them to websocket clients."""
 
     def __init__(
         self,
@@ -178,7 +199,7 @@ class BroadcastThread(threading.Thread):
         hub: JsmpegBroadcastHub,
         stop_event: MpEvent,
     ) -> None:
-        super().__init__(name=f"jsmpeg-broadcast:{camera_name}", daemon=True)
+        super().__init__(name=f"jsmpeg-publish:{camera_name}", daemon=True)
         self.camera_name = camera_name
         self.converter = converter
         self.hub = hub
@@ -205,7 +226,8 @@ class JsmpegCamera:
     def __init__(
         self,
         config: StreamConfig,
-        frame_queue: Queue,
+        frame_queue: FrameQueue,
+        frame_buffer: FrameBufferManager,
         hub: JsmpegBroadcastHub,
         stop_event: MpEvent,
     ) -> None:
@@ -213,16 +235,17 @@ class JsmpegCamera:
         self.converter = PipeMpegConverter(
             width=config.frame_width,
             height=config.frame_height,
-            target_fps=config.target_fps,
+            output_fps=config.jsmpeg_output_fps,
             quality=config.jsmpeg_quality,
         )
-        self.feeder = FeedThread(
+        self.feeder = PreviewFeedThread(
             config.camera_name,
             frame_queue,
+            frame_buffer,
             self.converter,
             stop_event,
         )
-        self.broadcaster = BroadcastThread(
+        self.publisher = MpegPublishThread(
             config.camera_name,
             self.converter,
             hub,
@@ -232,11 +255,11 @@ class JsmpegCamera:
     def start(self) -> None:
         self.converter.start()
         self.feeder.start()
-        self.broadcaster.start()
+        self.publisher.start()
         logger.info("JSMpeg camera started for %s", self.config.camera_name)
 
     def stop(self) -> None:
         self.converter.stop()
-        for thread in (self.feeder, self.broadcaster):
+        for thread in (self.feeder, self.publisher):
             if thread.is_alive():
                 thread.join(timeout=3)

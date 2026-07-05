@@ -44,9 +44,8 @@ class JsmpegBroadcastHub:
         try:
             while True:
                 try:
-                    chunk = subscriber.get(timeout=0.25)
+                    chunk = await asyncio.to_thread(subscriber.get, True, 0.25)
                 except queue.Empty:
-                    await asyncio.sleep(0)
                     continue
 
                 if chunk is None:

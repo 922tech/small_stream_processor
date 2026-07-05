@@ -23,19 +23,14 @@
       background: #000;
       border: 1px solid #333;
       border-radius: 6px;
-      overflow: hidden;
-      min-height: 360px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    #video-player {
       width: 100%;
-      line-height: 0;
+      max-width: 640px;
+      aspect-ratio: 4 / 3;
+      position: relative;
     }
-    #video-player canvas {
+    #video-wrap canvas {
       width: 100%;
-      height: auto;
+      height: 100%;
       display: block;
     }
     h2 {
@@ -69,13 +64,11 @@
   <div class="layout">
     <section>
       <h2>Video</h2>
-      <div id="video-wrap">
-        <div id="video-player" class="jsmpeg"></div>
-      </div>
+      <div id="video-wrap"></div>
     </section>
 
     <section>
-      <h2>Detections (motion frames only)</h2>
+      <h2>Detections (motion frames only) <span id="detection-count"></span></h2>
       <ul id="list"></ul>
     </section>
   </div>
@@ -85,18 +78,21 @@
   <script>
     const statusEl = document.getElementById("status");
     const listEl = document.getElementById("list");
+    const countEl = document.getElementById("detection-count");
     const maxItems = 30;
     const apiHost = window.STREAM_API_HOST || location.host;
     const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const jsmpegUrl = window.JSMPEG_WS_URL || `${wsProtocol}//${apiHost}/live/jsmpeg/test`;
-    const detectionsBase = `${wsProtocol}//${apiHost}`;
+    const jsmpegUrl = window.JSMPEG_WS_URL
+      || `${wsProtocol}//${apiHost}/live/jsmpeg/test`;
+    const detectionsUrl = `${wsProtocol}//${apiHost}/ws/detections`;
 
     let videoReady = false;
     let detectionsReady = false;
+    let detectionCount = 0;
 
     function updateStatus() {
       if (videoReady && detectionsReady) {
-        statusEl.textContent = "Video and detections connected";
+        statusEl.textContent = `Live (${detectionCount} detections received)`;
       } else if (videoReady) {
         statusEl.textContent = "Video connected, waiting for detections…";
       } else if (detectionsReady) {
@@ -104,29 +100,30 @@
       }
     }
 
-    const videoWrap = document.getElementById("video-player");
+    statusEl.textContent = "Connecting video to " + jsmpegUrl;
+
     new JSMpeg.VideoElement(
-      videoWrap,
+      document.getElementById("video-wrap"),
       jsmpegUrl,
-      {},
+      {
+        canvasWidth: 640,
+        canvasHeight: 480,
+      },
       {
         audio: false,
+        autoplay: true,
         protocols: [],
         disableGl: true,
         disableWebAssembly: true,
         videoBufferSize: 4 * 1024 * 1024,
-        onVideoDecode: () => {
-          if (!videoReady) {
-            videoReady = true;
-            updateStatus();
-          }
+        hookOnEstablished: () => {
+          videoReady = true;
+          updateStatus();
         },
       },
     );
 
-    statusEl.textContent = "Connecting video to " + jsmpegUrl;
-
-    const detectionsSocket = new WebSocket(`${detectionsBase}/ws/detections`);
+    const detectionsSocket = new WebSocket(detectionsUrl);
 
     detectionsSocket.onopen = () => {
       detectionsReady = true;
@@ -139,11 +136,15 @@
     };
 
     detectionsSocket.onerror = () => {
-      statusEl.textContent = "Detections connection error";
+      statusEl.textContent = "Detections connection error (" + detectionsUrl + ")";
     };
 
     detectionsSocket.onmessage = (event) => {
       const data = JSON.parse(event.data);
+      detectionCount += 1;
+      countEl.textContent = `(${detectionCount})`;
+      updateStatus();
+
       const item = document.createElement("li");
       item.textContent = JSON.stringify(data);
       listEl.prepend(item);

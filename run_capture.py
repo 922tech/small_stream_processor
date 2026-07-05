@@ -5,6 +5,7 @@ from multiprocessing import Event
 from small_stream_processor.capture_process import CaptureProcess
 from small_stream_processor.config import StreamConfig
 from small_stream_processor.frame import FrameBufferManager, FrameQueue
+from small_stream_processor.process_utils import stop_processes
 from small_stream_processor.stream_reader import StreamReader
 
 logging.basicConfig(
@@ -58,6 +59,8 @@ def main() -> None:
     try:
         capture.join()
     finally:
+        stop_event.set()
+        stop_processes((capture,))
         frame_buffer.cleanup()
 
 

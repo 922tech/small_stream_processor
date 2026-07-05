@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from multiprocessing import Event, Queue
+from multiprocessing import Event
 
 from small_stream_processor.capture_process import CaptureProcess
 from small_stream_processor.config import StreamConfig
@@ -16,8 +16,8 @@ class PipelineResources:
     frame_buffer: FrameBufferManager
     motion_queue: FrameQueue
     detection_queue: FrameQueue
-    player_queue: FrameQueue
-    preview_queue: Queue
+    detection_results_queue: FrameQueue
+    preview_queue: FrameQueue
 
 
 def build_pipeline(config: StreamConfig, stop_event: Event) -> PipelineResources:
@@ -38,12 +38,16 @@ def build_pipeline(config: StreamConfig, stop_event: Event) -> PipelineResources
         redis_url=config.redis_url,
         max_len=config.shm_slot_count * 2,
     )
-    player_queue = FrameQueue(
-        name=config.player_queue,
+    detection_results_queue = FrameQueue(
+        name=config.detection_results_queue,
         redis_url=config.redis_url,
         max_len=config.shm_slot_count * 2,
     )
-    preview_queue: Queue = Queue(maxsize=8)
+    preview_queue = FrameQueue(
+        name=config.preview_queue,
+        redis_url=config.redis_url,
+        max_len=2,
+    )
     stream_reader = StreamReader(
         rtsp_url=config.rtsp_url,
         width=config.frame_width,
@@ -73,7 +77,7 @@ def build_pipeline(config: StreamConfig, stop_event: Event) -> PipelineResources
     detector = ObjectDetector(
         frame_buffer=frame_buffer,
         input_queue=detection_queue,
-        output_queue=player_queue,
+        output_queue=detection_results_queue,
         stop_event=stop_event,
     )
     return PipelineResources(
@@ -83,6 +87,6 @@ def build_pipeline(config: StreamConfig, stop_event: Event) -> PipelineResources
         frame_buffer=frame_buffer,
         motion_queue=motion_queue,
         detection_queue=detection_queue,
-        player_queue=player_queue,
+        detection_results_queue=detection_results_queue,
         preview_queue=preview_queue,
     )
