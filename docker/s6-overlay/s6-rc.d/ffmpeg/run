@@ -1,0 +1,10 @@
+#!/command/with-contenv sh
+VIDEO="/app/small_stream_processor/camera_sample.mp4"
+
+until nc -z 127.0.0.1 8554 2>/dev/null; do
+    sleep 1
+done
+
+exec ffmpeg -re -stream_loop -1 -i "$VIDEO" \
+    -c:v libx264 -preset veryfast -tune zerolatency \
+    -c:a aac -f rtsp rtsp://127.0.0.1:8554/test

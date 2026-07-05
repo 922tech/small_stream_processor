@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 
 
 @dataclass
@@ -11,7 +12,7 @@ class StreamConfig:
     target_fps: int = 10
     shm_slot_count: int = 20
     channels: int = 3
-    motion_threshold: float = 5.0
+    motion_threshold: float = 2.5
     jsmpeg_quality: int = 8
     jsmpeg_output_fps: int = 25
     api_host: str = "0.0.0.0"
@@ -43,6 +44,14 @@ class StreamConfig:
     @property
     def frame_size_bytes(self) -> int:
         return self.frame_width * self.frame_height * self.channels
+
+    @classmethod
+    def from_env(cls) -> "StreamConfig":
+        config = cls()
+        redis_url = os.environ.get("REDIS_URL")
+        if redis_url:
+            config = replace(config, redis_url=redis_url)
+        return config
 
     @property
     def motion_queue(self) -> str:

@@ -1,0 +1,13 @@
+#!/command/with-contenv sh
+until python -c "import os, redis; redis.from_url(os.environ['REDIS_URL']).ping()" 2>/dev/null; do
+    sleep 1
+done
+
+until nc -z 127.0.0.1 8554 2>/dev/null; do
+    sleep 1
+done
+
+sleep 3
+
+cd /app
+exec python -m small_stream_processor.run_server

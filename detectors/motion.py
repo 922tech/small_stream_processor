@@ -18,7 +18,7 @@ class MotionDetector(Process):
         input_queue: FrameQueue,
         output_queue: FrameQueue,
         stop_event: Event,
-        threshold: float = 5.0,
+        threshold: float = 2.5,
     ) -> None:
         super().__init__(name=f"motion:{frame_buffer.camera_name}", daemon=True)
         self.frame_buffer = frame_buffer

@@ -185,7 +185,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    Supervisor(StreamConfig()).run()
+    Supervisor(StreamConfig.from_env()).run()
 
 
 if __name__ == "__main__":

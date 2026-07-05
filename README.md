@@ -53,83 +53,269 @@ python -m unittest discover -s small_stream_processor/tests -v
 ## Architecture overview
 
 ```mermaid
-flowchart LR
-  RTSP[RTSP source] --> Capture
+flowchart TB
+  subgraph rtsp [Input]
+    RTSP[RTSP source]
+  end
 
-  subgraph processes [Worker processes]
+  subgraph proc [Worker processes]
     Capture[CaptureProcess]
     Motion[MotionDetector]
     Detector[ObjectDetector]
   end
 
-  subgraph memory [Local memory]
-    SHM[(Shared memory slots)]
-    PreviewQ[(preview_queue)]
+  subgraph shm [Shared memory]
+    SHM[(FrameBufferManager slots)]
   end
 
-  subgraph redis [Redis Streams]
+  subgraph redis [Redis Streams — FrameQueue]
     MQ[motion_detection_*]
     DQ[object_detection_*]
-    PQ[player_*]
+    DRQ[detection_results_*]
+    PVQ[preview_*]
   end
 
-  subgraph main [Main process]
-    Player[Player thread]
-    JSMpeg[JSMpeg encoder]
+  subgraph main [Main process — Supervisor]
+    Broadcaster[DetectionBroadcaster]
+    JCam[JsmpegCamera]
     Hub[JsmpegBroadcastHub]
-    API[FastAPI]
-    UI[Static server :8080]
+    API[ApiServer / FastAPI]
+    Static[StaticServer :8080]
+    JWS[JsmpegWebSocketServer :8082]
   end
 
+  RTSP --> Capture
   Capture --> SHM
-  Capture --> PreviewQ
   Capture -->|FrameAddress| MQ
+  Capture -->|FrameAddress| PVQ
   MQ --> Motion
-  Motion -->|reads SHM| SHM
+  Motion -->|read slot| SHM
   Motion -->|FrameAddress| DQ
   DQ --> Detector
-  Detector -->|reads SHM| SHM
-  Detector -->|DetectionResult| PQ
-  PQ --> Player
-  Player -->|JSON| API
-  PreviewQ --> JSMpeg
-  JSMpeg --> Hub
+  Detector -->|read slot| SHM
+  Detector -->|DetectionResult JSON| DRQ
+  DRQ --> Broadcaster
+  Broadcaster -->|JSON| API
+  PVQ --> JCam
+  JCam -->|read slot| SHM
+  JCam -->|MPEG-TS bytes| Hub
   Hub --> API
-  Hub --> WS8082[WS :8082]
+  Hub --> JWS
   API --> Browser[Browser]
-  UI --> Browser
+  Static --> Browser
 ```
 
 ---
 
-## Pipeline flow
+## Class hierarchy
+
+The codebase is organized in layers. **Infrastructure** types hold data and connections. **Workers** are `multiprocessing.Process` subclasses that run in child processes. **Output** types run in the main process as threads or asyncio tasks. **`Supervisor`** (`run_server.py`) constructs everything and owns the lifecycle.
+
+```
+StreamConfig                          # config.py — all defaults and queue name helpers
+
+frame/
+├── FrameAddress                      # dataclass — metadata for one frame in SHM
+├── FrameQueue                        # Redis Streams wrapper (put/get/get_latest)
+└── FrameBufferManager                # SHM slot pool, round-robin write_frame()
+
+stream_reader.py
+└── StreamReader                      # ffmpeg RTSP → raw RGB bytes (used by capture)
+
+capture_process.py
+└── CaptureProcess(Process)           # writes SHM, publishes FrameAddress to queues
+
+detectors/
+├── MotionDetector(Process)           # frame-diff gate; forwards or drops frames
+└── ObjectDetector(Process)           # mock inference
+    ├── BoundingBox                   # dataclass
+    └── DetectionResult               # dataclass → JSON on detection_results queue
+
+pipeline.py
+├── PipelineResources                 # dataclass — all wired workers + queues
+└── build_pipeline()                  # factory / dependency injection
+
+player/
+├── DetectionBroadcaster              # thread: Redis → asyncio fan-out (NOT video)
+├── StaticServer                      # HTTP :8080, serves client/, writes config.js
+└── jsmpeg/
+    ├── PipeMpegConverter             # ffmpeg pipe: rgb24 stdin → mpegts stdout
+    ├── PreviewFeedThread(Thread)     # FrameQueue → SHM read → encoder @ 25 fps
+    ├── MpegPublishThread(Thread)     # encoder stdout → JsmpegBroadcastHub
+    ├── JsmpegCamera                  # owns converter + feed + publish threads
+    ├── JsmpegBroadcastHub            # thread-safe MPEG-TS fan-out to WS clients
+    └── JsmpegWebSocketServer         # optional standalone WS on :8082
+
+api.py
+└── ApiServer                         # FastAPI routes + static mount on :8000
+
+metrics.py
+└── StreamMetrics                     # Prometheus registry
+
+process_utils.py                      # parent-death signals, subprocess cleanup
+
+run_server.py
+└── Supervisor                        # wires pipeline + output + uvicorn; start/stop
+```
+
+### Ownership and process boundaries
+
+| Class | Runs in | Owns / drives |
+|-------|---------|----------------|
+| `CaptureProcess` | child process | `StreamReader` (capture ffmpeg), writes `FrameBufferManager` |
+| `MotionDetector` | child process | reads SHM via `FrameAddress`, no ffmpeg |
+| `ObjectDetector` | child process | reads SHM via `FrameAddress`, publishes JSON |
+| `DetectionBroadcaster` | main process (thread) | consumes `detection_results_*` Redis stream |
+| `JsmpegCamera` | main process (threads) | preview queue → pipe encoder ffmpeg |
+| `JsmpegBroadcastHub` | main process | fan-out buffer between encoder and WebSockets |
+| `ApiServer` | main process (asyncio) | HTTP + WebSocket endpoints |
+| `Supervisor` | main process | all of the above, worker join/terminate on shutdown |
+
+Workers are **`daemon=True`** processes. On Linux they also register **`PR_SET_PDEATHSIG`** so they receive SIGTERM if the parent exits unexpectedly. ffmpeg children use the same parent-death hook and no longer call `start_new_session=True`, so they do not detach into orphan sessions.
+
+---
+
+## Data flow
+
+### Message types at each stage
+
+| Stage | Queue / channel | Payload type | Size |
+|-------|-----------------|--------------|------|
+| Capture → motion | `motion_detection_{camera}` | `FrameAddress` | ~100 B |
+| Capture → preview | `preview_{camera}` | `FrameAddress` | ~100 B |
+| Motion → detector | `object_detection_{camera}` | `FrameAddress` | ~100 B |
+| Detector → browser path | `detection_results_{camera}` | `DetectionResult` as JSON dict | ~1 KB |
+| Preview → JSMpeg | (same Redis stream) | `FrameAddress` → pixels read from SHM | pixels in SHM only |
+| JSMpeg → browser | WebSocket | MPEG-TS binary chunks | ~KB per chunk |
+
+**Rule:** Redis carries **addresses and JSON only**. Pixel data lives in **shared memory** and is read by slot name from the address.
+
+### FrameAddress (the envelope)
+
+Produced by `CaptureProcess` for every captured frame:
+
+```python
+FrameAddress(
+    timestamp, frame_id, camera_name,
+    shm_slot,      # e.g. "test_frame3"
+    width, height, channels
+)
+```
+
+Consumers (`MotionDetector`, `ObjectDetector`, `PreviewFeedThread`) call `frame_buffer.read_slot(address.shm_slot)` to get a numpy view, then `release_slot()` when done (motion releases on drop; detector releases after inference).
+
+### Detection path (metadata only through Redis)
 
 ```
 RTSP
-  └─► CaptureProcess          (1× ffmpeg, raw RGB frames)
-        ├─► FrameBufferManager  (SHM round-robin write)
-        ├─► preview_queue       (copy of raw bytes for live view)
-        └─► motion_detection_{camera}   (Redis Stream: FrameAddress)
+  └─► StreamReader.read_frame()           raw RGB bytes
+        └─► FrameBufferManager.write_frame()  → shm_slot name
+              └─► FrameAddress
+                    ├─► motion_detection_{camera}     (FrameQueue.put)
+                    └─► preview_{camera}              (FrameQueue.put)
 
 MotionDetector
-  ├─► reads pixels from SHM via FrameAddress
-  ├─► drops static frames
-  └─► object_detection_{camera}         (Redis Stream: FrameAddress)
+  └─► input:  motion_detection_{camera}     (FrameQueue.get)
+  └─► read SHM, compare to previous sample
+  └─► if motion: object_detection_{camera}  (FrameQueue.put same FrameAddress)
+  └─► if static: release_slot, drop
 
-ObjectDetector  (mock)
-  ├─► reads pixels from SHM
-  └─► player_{camera}                   (Redis Stream: DetectionResult)
+ObjectDetector
+  └─► input:  object_detection_{camera}
+  └─► read SHM, run mock detect()
+  └─► output: detection_results_{camera}    (FrameQueue.put_data JSON)
 
-Player
-  └─► fans out JSON to /ws/detections WebSocket clients
-
-JsmpegCamera
-  ├─► FeedThread reads preview_queue
-  ├─► PipeMpegConverter (ffmpeg stdin: rgb24 → stdout: mpegts)
-  └─► JsmpegBroadcastHub → WebSocket clients
+DetectionBroadcaster  (main process thread)
+  └─► input:  detection_results_{camera}    (FrameQueue.get_data)
+  └─► async fan-out to /ws/detections WebSocket subscribers
 ```
 
-Each stage only receives **addresses** (timestamp, frame id, SHM slot name, dimensions) through Redis. The actual pixel data never crosses process boundaries except through shared memory (and the small preview queue for live video).
+### Live video path (preview uses same FrameQueue + SHM)
+
+There is **one** RTSP ffmpeg (inside `CaptureProcess`). Browser video is **not** a second RTSP pull.
+
+```
+CaptureProcess
+  └─► preview_{camera}   FrameAddress (max_len=2 in Redis)
+
+JsmpegCamera / PreviewFeedThread
+  └─► preview_{camera}   FrameQueue.get_latest_frame()
+  └─► frame_buffer.read_slot() → bytes
+  └─► PipeMpegConverter.write()     rgb24 @ 25 fps (repeats last frame to pace)
+  └─► PipeMpegConverter.read()      mpegts chunks
+
+MpegPublishThread
+  └─► JsmpegBroadcastHub.publish(chunk)
+
+JsmpegBroadcastHub
+  └─► async/stream per WebSocket client
+        ├─► ApiServer  /live/jsmpeg/{camera}   (port 8000)
+        └─► JsmpegWebSocketServer /{camera}    (port 8082, optional)
+```
+
+### Wiring (`build_pipeline` → `Supervisor`)
+
+```python
+# pipeline.py — creates shared resources once
+frame_buffer = FrameBufferManager(...)
+motion_queue, detection_queue, detection_results_queue, preview_queue = FrameQueue(...)
+
+capture  = CaptureProcess(stream_reader, frame_buffer, motion_queue, preview_queue=...)
+motion   = MotionDetector(frame_buffer, motion_queue, detection_queue)
+detector = ObjectDetector(frame_buffer, detection_queue, detection_results_queue)
+
+# run_server.py — main-process output
+detection_broadcaster = DetectionBroadcaster(detection_results_queue, ...)
+jsmpeg_camera = JsmpegCamera(config, preview_queue, frame_buffer, hub, ...)
+api = ApiServer(detection_broadcaster, jsmpeg_hub=hub, ...)
+```
+
+Nothing inside a worker constructs its own Redis client or SHM region — everything is injected at the wiring layer.
+
+### Startup and shutdown order (`Supervisor.run`)
+
+**Startup**
+
+1. Bind network: `JsmpegWebSocketServer` (:8082) → `StaticServer` (:8080)
+2. Start workers: capture, motion, detector, `JsmpegCamera` threads
+3. Start uvicorn / `ApiServer` (:8000)
+
+**Shutdown** (Ctrl+C / SIGTERM)
+
+1. Signal handler closes live streams (`DetectionBroadcaster.stop`, `JsmpegBroadcastHub.close`) so WebSocket handlers unblock
+2. Uvicorn lifespan stops queue monitor, calls `Supervisor.stop()`
+3. `stop_event` set → workers exit loops → ffmpeg stopped → processes terminated/killed
+4. SHM slots unlinked
+
+---
+
+## Pipeline flow (compact)
+
+```
+RTSP
+  └─► CaptureProcess          (1× ffmpeg, raw RGB)
+        ├─► FrameBufferManager  (SHM round-robin)
+        ├─► preview_{camera}    (FrameAddress — live view)
+        └─► motion_detection_{camera}   (FrameAddress)
+
+MotionDetector
+  ├─► reads SHM via FrameAddress
+  ├─► drops static frames
+  └─► object_detection_{camera}         (FrameAddress)
+
+ObjectDetector
+  ├─► reads SHM
+  └─► detection_results_{camera}        (DetectionResult JSON)
+
+DetectionBroadcaster
+  └─► fans out JSON to /ws/detections
+
+JsmpegCamera
+  ├─► PreviewFeedThread reads preview_{camera} + SHM
+  ├─► PipeMpegConverter (ffmpeg rgb24 → mpegts)
+  ├─► MpegPublishThread → JsmpegBroadcastHub
+  └─► WebSocket clients (API :8000 and optional :8082)
+```
 
 ---
 
@@ -155,7 +341,7 @@ Static scenes produce no detection traffic. Only frames that exceed a pixel-diff
 
 Only **one** ffmpeg process reads RTSP (inside `CaptureProcess`). Live browser video is **not** a second RTSP transcode — that pattern fails on many RTSP servers (including MediaMTX) when multiple transcoders subscribe simultaneously.
 
-Instead, capture pushes a copy of each raw frame into a bounded `multiprocessing.Queue`, and `PipeMpegConverter` encodes from a stdin pipe. Same approach used by mature NVR output paths: encode from captured frames, not from a duplicate stream pull.
+Instead, capture publishes a `FrameAddress` to `preview_{camera}` (same Redis + SHM pattern as the rest of the pipeline). `PreviewFeedThread` reads the latest address, copies pixels from SHM, and feeds `PipeMpegConverter` over a stdin pipe. Same approach used by mature NVR output paths: encode from captured frames, not from a duplicate stream pull.
 
 ### 6. JSMpeg broadcast hub
 
@@ -170,9 +356,17 @@ The hub decouples the ffmpeg broadcast thread from any specific WebSocket implem
 
 The browser connects to `ws://127.0.0.1:8000/live/jsmpeg/test`, not a separate port. This mirrors the production pattern where a reverse proxy forwards `/live/jsmpeg/` to an internal WebSocket server — one origin for the UI, fewer cross-port issues.
 
-### 8. Non-blocking ffmpeg I/O for clean shutdown
+### 8. Process and subprocess lifecycle
 
-`StreamReader.read_frame()` and `PipeMpegConverter.read()` use `select()` with a short timeout so worker loops can check `stop_event` instead of blocking forever on ffmpeg stdout. ffmpeg processes are terminated with a 2-second grace period before `kill()`.
+`process_utils.py` centralizes cleanup:
+
+- **`bootstrap_worker_process`** — Linux `PR_SET_PDEATHSIG` + SIGTERM handler sets `stop_event`
+- **`popen_child_process`** — ffmpeg inherits parent-death signal (no `start_new_session`)
+- **`terminate_subprocess` / `stop_processes`** — terminate → wait → kill
+
+`StreamReader` and `PipeMpegConverter` use `select()` with a short timeout so loops can check `stop_event` instead of blocking forever on ffmpeg stdout.
+
+On shutdown, live WebSocket handlers are unblocked first (`DetectionBroadcaster` and `JsmpegBroadcastHub` send sentinel values), then workers and ffmpeg are stopped.
 
 ### 9. Pickle-safe multiprocessing objects
 
@@ -192,16 +386,17 @@ There is no separate `schemas/` package. `FrameAddress` lives in `frame/queue.py
 | `frame/queue.py` | `FrameAddress`, `FrameQueue` (Redis Streams put/get) |
 | `frame/buffer.py` | `FrameBufferManager` — SHM slot pool, round-robin writes |
 | `stream_reader.py` | RTSP → raw RGB via ffmpeg |
-| `capture_process.py` | RTSP capture, SHM write, queue publish, preview fan-out |
-| `detectors/motion.py` | Frame differencing gate; drops static frames |
-| `detectors/object.py` | Mock detector; publishes `DetectionResult` |
-| `pipeline.py` | `build_pipeline()` — wires all workers and resources |
-| `player/live.py` | Consumes detection queue; async fan-out to WebSocket subscribers |
-| `player/jsmpeg/camera.py` | `PipeMpegConverter`, feed/broadcast threads |
-| `player/jsmpeg/hub.py` | Thread-safe MPEG-TS fan-out hub |
+| `capture_process.py` | `CaptureProcess` — RTSP capture, SHM write, queue publish |
+| `detectors/motion.py` | `MotionDetector` — frame differencing gate |
+| `detectors/object.py` | `ObjectDetector`, `DetectionResult`, `BoundingBox` |
+| `pipeline.py` | `PipelineResources`, `build_pipeline()` — DI wiring |
+| `player/detection_broadcaster.py` | Redis detection results → WebSocket JSON fan-out |
+| `player/jsmpeg/camera.py` | `JsmpegCamera`, `PipeMpegConverter`, feed/publish threads |
+| `player/jsmpeg/hub.py` | `JsmpegBroadcastHub` — MPEG-TS fan-out |
 | `player/jsmpeg/server.py` | Optional standalone WebSocket server on :8082 |
-| `api.py` | FastAPI — `/health`, `/metrics`, detections WS, JSMpeg WS |
 | `player/static_server.py` | Serves `client/` and writes runtime `config.js` |
+| `process_utils.py` | Parent-death signals, subprocess/worker cleanup |
+| `api.py` | `ApiServer` — `/health`, `/metrics`, WebSockets, static mount |
 | `run_server.py` | `Supervisor` — orchestrates workers, API, UI, JSMpeg |
 | `run_pipeline.py` | CLI-only pipeline without HTTP |
 | `metrics.py` | Prometheus counters/gauges |
@@ -227,12 +422,20 @@ All defaults are in `StreamConfig` (`config.py`). Important fields:
 | `rtsp_url` | `rtsp://localhost:8554/test` | Single RTSP source |
 | `redis_url` | `redis://:infini_rag_flow@localhost:6379/0` | Redis Streams backend |
 | `frame_width` / `frame_height` | 640 × 480 | Capture and encode size |
-| `target_fps` | 10 | Capture rate and JSMpeg input rate |
+| `target_fps` | 10 | RTSP capture rate |
+| `jsmpeg_output_fps` | 25 | Live encoder output (MPEG-1 requires ~25 fps) |
 | `shm_slot_count` | 20 | SHM circular buffer depth |
-| `motion_threshold` | 5.0 | Mean pixel diff for motion gate |
+| `motion_threshold` | 2.5 | Mean pixel diff for motion gate (lower = more sensitive) |
 | `jsmpeg_quality` | 8 | ffmpeg mpeg1video `-q` value |
 
-Queue names follow `{stage}_{camera_name}` (e.g. `motion_detection_test`).
+Queue names follow `{stage}_{camera_name}`:
+
+| Helper on `StreamConfig` | Redis stream name (default camera) |
+|--------------------------|-------------------------------------|
+| `motion_queue` | `motion_detection_test` |
+| `detection_queue` | `object_detection_test` |
+| `detection_results_queue` | `detection_results_test` |
+| `preview_queue` | `preview_test` |
 
 ---
 
@@ -272,20 +475,21 @@ small_stream_processor/
 ├── detectors/               # Processing stages
 │   ├── motion.py            # MotionDetector
 │   └── object.py            # ObjectDetector, DetectionResult, BoundingBox
-├── player/                  # Output / playback
-│   ├── live.py              # Detection WebSocket fan-out (Player)
-│   ├── static_server.py     # Browser UI on :8080
-│   └── jsmpeg/              # Live video transcoding + WebSocket
-│       ├── camera.py        # PipeMpegConverter, JsmpegCamera
-│       ├── hub.py           # JsmpegBroadcastHub
-│       └── server.py        # Optional standalone WS on :8082
+├── player/                  # Browser output (main process)
+│   ├── detection_broadcaster.py   # Detection JSON → WebSocket
+│   ├── static_server.py           # Browser UI on :8080
+│   └── jsmpeg/
+│       ├── camera.py              # PipeMpegConverter, JsmpegCamera
+│       ├── hub.py                 # JsmpegBroadcastHub
+│       └── server.py              # Optional standalone WS on :8082
+├── process_utils.py         # Subprocess/worker lifecycle helpers
 ├── config.py
 ├── pipeline.py              # build_pipeline() wiring / DI
 ├── capture_process.py
 ├── stream_reader.py
 ├── api.py
 ├── metrics.py
-├── run_server.py
+├── run_server.py            # Supervisor
 ├── run_pipeline.py
 └── requirements.txt
 ```
