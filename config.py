@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 class StreamConfig:
     camera_name: str = "test"
     rtsp_url: str = "rtsp://localhost:8554/test"
-    redis_url: str = "redis://:infini_rag_flow@localhost:6379/0"
+    redis_url: str = "redis://:arash@localhost:6379/0"
     frame_width: int = 640
     frame_height: int = 480
     target_fps: int = 10

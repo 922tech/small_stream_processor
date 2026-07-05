@@ -7,25 +7,11 @@ The design follows patterns common in production video systems: **one RTSP reade
 ---
 
 ## Quick start
-
-### Prerequisites
-
-- Python 3.11+
-- Redis (default: `redis://:infini_rag_flow@localhost:6379/0`)
-- ffmpeg
-- An RTSP source (default: `rtsp://localhost:8554/test`)
-
-### Install
-
-```bash
-pip install -r requirements.txt
+Just run 
 ```
-
-### Run (full stack: pipeline + API + UI + live video)
-
-```bash
-python -m small_stream_processor.run_server
+docker compose up 
 ```
+The services run inside one container for simplicity
 
 | URL | Purpose |
 |-----|---------|
@@ -109,7 +95,11 @@ flowchart TB
 
 ## Class hierarchy
 
-The codebase is organized in layers. **Infrastructure** types hold data and connections. **Workers** are `multiprocessing.Process` subclasses that run in child processes. **Output** types run in the main process as threads or asyncio tasks. **`Supervisor`** (`run_server.py`) constructs everything and owns the lifecycle.
+The codebase is mostly written by AI but the code is very human-readable and follows OOP.
+There are 2 types of process in the runtime of project: 
+1. Supervisor process
+2. Worker processes (see the chart or table below)
+**Workers** are `multiprocessing.Process` subclasses that run in child processes. **Output** types run in the main process as threads or asyncio tasks. **`Supervisor`** (`run_server.py`) constructs everything and owns the lifecycle.
 
 ```
 StreamConfig                          # config.py — all defaults and queue name helpers
@@ -160,16 +150,16 @@ run_server.py
 
 ### Ownership and process boundaries
 
-| Class | Runs in | Owns / drives |
-|-------|---------|----------------|
-| `CaptureProcess` | child process | `StreamReader` (capture ffmpeg), writes `FrameBufferManager` |
-| `MotionDetector` | child process | reads SHM via `FrameAddress`, no ffmpeg |
-| `ObjectDetector` | child process | reads SHM via `FrameAddress`, publishes JSON |
-| `DetectionBroadcaster` | main process (thread) | consumes `detection_results_*` Redis stream |
-| `JsmpegCamera` | main process (threads) | preview queue → pipe encoder ffmpeg |
-| `JsmpegBroadcastHub` | main process | fan-out buffer between encoder and WebSockets |
-| `ApiServer` | main process (asyncio) | HTTP + WebSocket endpoints |
-| `Supervisor` | main process | all of the above, worker join/terminate on shutdown |
+| Class | Runs in | Owns / drives | Role |
+|-------|---------|----------------| ------------- |
+| `CaptureProcess` | child process | `StreamReader` (capture ffmpeg), writes `FrameBufferManager` | Calls ffmpeg to capture the frames from the RTSP source |
+| `MotionDetector` | child process | reads SHM via `FrameAddress`, no ffmpeg | Compares frames to detect motions, Enqueues motions for object detection |
+| `ObjectDetector` | child process | reads SHM via `FrameAddress`, publishes JSON | Gets frames for object detection and publishes bounding boxes |
+| `DetectionBroadcaster` | main process (thread) | consumes `detection_results_*` Redis stream | Sends the detections for the clients via ws API |
+| `JsmpegCamera` | main process (threads) | preview queue → pipe encoder ffmpeg | Transcodes the RTSP into Mpeg for Jsmpeg player in the frontend
+| `JsmpegBroadcastHub` | main process | fan-out buffer between encoder and WebSockets | Broadcasts frames to the client via ws API |
+| `ApiServer` | main process (asyncio) | HTTP + WebSocket endpoints | Static HTTP server + metrics server |
+| `Supervisor` | main process | all of the above, worker join/terminate on shutdown | Daemon that manages the whole runtime
 
 Workers are **`daemon=True`** processes. On Linux they also register **`PR_SET_PDEATHSIG`** so they receive SIGTERM if the parent exits unexpectedly. ffmpeg children use the same parent-death hook and no longer call `start_new_session=True`, so they do not detach into orphan sessions.
 
@@ -189,6 +179,8 @@ Workers are **`daemon=True`** processes. On Linux they also register **`PR_SET_P
 | JSMpeg → browser | WebSocket | MPEG-TS binary chunks | ~KB per chunk |
 
 **Rule:** Redis carries **addresses and JSON only**. Pixel data lives in **shared memory** and is read by slot name from the address.
+
+**NOTE**: If it was an enterprise grade project or was more focused on forensics, instead of frames in shared memory slots, the segments of video stream would have been saved on object storatge instead.
 
 ### FrameAddress (the envelope)
 
@@ -372,9 +364,6 @@ On shutdown, live WebSocket handlers are unblocked first (`DetectionBroadcaster`
 
 `FrameQueue` and `FrameBufferManager` implement `__getstate__` / `__setstate__` so they survive `spawn` pickling when passed into child processes. Redis clients and SHM handles are recreated on unpickle.
 
-### 10. Schemas live with their owner
-
-There is no separate `schemas/` package. `FrameAddress` lives in `frame/queue.py`, `DetectionResult` / `BoundingBox` in `detectors/object.py`, and `StreamConfig` in `config.py`. Each dataclass sits next to the class that produces or consumes it.
 
 ---
 
@@ -410,32 +399,6 @@ There is no separate `schemas/` package. `FrameAddress` lives in `frame/queue.py
 | `python -m small_stream_processor.run_server` | Full stack: capture + motion + detector + API + static UI + JSMpeg |
 | `python -m small_stream_processor.run_pipeline` | Pipeline workers only; prints detections to stdout |
 | `python -m small_stream_processor.run_capture` | Capture process in isolation (debug) |
-
----
-
-## Configuration
-
-All defaults are in `StreamConfig` (`config.py`). Important fields:
-
-| Field | Default | Notes |
-|-------|---------|-------|
-| `rtsp_url` | `rtsp://localhost:8554/test` | Single RTSP source |
-| `redis_url` | `redis://:infini_rag_flow@localhost:6379/0` | Redis Streams backend |
-| `frame_width` / `frame_height` | 640 × 480 | Capture and encode size |
-| `target_fps` | 10 | RTSP capture rate |
-| `jsmpeg_output_fps` | 25 | Live encoder output (MPEG-1 requires ~25 fps) |
-| `shm_slot_count` | 20 | SHM circular buffer depth |
-| `motion_threshold` | 2.5 | Mean pixel diff for motion gate (lower = more sensitive) |
-| `jsmpeg_quality` | 8 | ffmpeg mpeg1video `-q` value |
-
-Queue names follow `{stage}_{camera_name}`:
-
-| Helper on `StreamConfig` | Redis stream name (default camera) |
-|--------------------------|-------------------------------------|
-| `motion_queue` | `motion_detection_test` |
-| `detection_queue` | `object_detection_test` |
-| `detection_results_queue` | `detection_results_test` |
-| `preview_queue` | `preview_test` |
 
 ---
 
